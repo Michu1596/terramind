@@ -5,6 +5,7 @@
 #   launch.sh probe | bench [--model SIZE] [--gpu TYPE] [--no-write] | test      (all accept --dry-run)
 # Values in tuned.env are defaults; flags win. Re-running after a failure resubmits everything:
 # finished shards exit immediately.
+# model size: tiny, small, base, large
 set -euo pipefail
 
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
