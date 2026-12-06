@@ -11,12 +11,17 @@ from typing import Callable, NamedTuple, Protocol
 import torch
 from huggingface_hub import hf_hub_download
 
+from data_extraction.disk import dir_bytes
+from data_extraction.log import get_logger
 from data_extraction.sample import Sample, decode_pair
 from data_extraction.settings import Settings
+
+log = get_logger("shards")
 
 REPO_ID = "ibm-esa-geospatial/TerraMesh"
 MODALITIES = ("S2L2A", "DEM")
 SHARD_ESTIMATE_GB = 7.0
+SCRATCH_FREE_MARGIN_GB = 1.0
 DOWNLOAD_ATTEMPTS = 3
 MEMBER_SUFFIX = ".zarr.zip"
 
@@ -39,19 +44,8 @@ def shard_tar_name(shard_id: int) -> str:
     return f"majortom_shard_{shard_id:06d}.tar"
 
 
-def _dir_bytes(path: Path) -> int:
-    total = 0
-    for dirpath, _, filenames in os.walk(path):
-        for name in filenames:
-            try:
-                total += os.path.getsize(os.path.join(dirpath, name))
-            except FileNotFoundError:  # removed by a concurrent task
-                pass
-    return total
-
-
 def scratch_usage_gb(settings: Settings) -> float:
-    return (_dir_bytes(settings.scratch_dir) + _dir_bytes(settings.run_dir)) / 1024**3
+    return (dir_bytes(settings.scratch_dir) + dir_bytes(settings.run_dir)) / 1024**3
 
 
 def _download_with_retries(settings: Settings, filename: str, local_dir: Path) -> Path:
@@ -66,9 +60,10 @@ def _download_with_retries(settings: Settings, filename: str, local_dir: Path) -
                     local_dir=str(local_dir),
                 )
             )
-        except Exception:
+        except Exception as exc:
             if attempt == DOWNLOAD_ATTEMPTS:
                 raise
+            log.warning("download of %s failed (attempt %d/%d): %r", filename, attempt, DOWNLOAD_ATTEMPTS, exc)
             time.sleep(10 * attempt)
     raise AssertionError("unreachable")
 
@@ -77,6 +72,14 @@ def download_shard(settings: Settings, shard_id: int) -> ShardFiles:
     root = settings.shard_scratch_dir / f"shard_{shard_id}"
     if root.exists():
         shutil.rmtree(root)
+    settings.scratch_dir.mkdir(parents=True, exist_ok=True)
+    free_gb = shutil.disk_usage(settings.scratch_dir).free / 1024**3
+    if free_gb < SHARD_ESTIMATE_GB + SCRATCH_FREE_MARGIN_GB:
+        # the budget below only counts our own files; other jobs on a shared node disk can fill it too
+        raise DiskBudgetExceeded(
+            f"only {free_gb:.1f} GB free on the disk holding {settings.scratch_dir}, "
+            f"shard {shard_id} needs about {SHARD_ESTIMATE_GB} GB"
+        )
     usage = scratch_usage_gb(settings)
     if usage + SHARD_ESTIMATE_GB > settings.max_data_gb:
         raise DiskBudgetExceeded(
@@ -84,11 +87,18 @@ def download_shard(settings: Settings, shard_id: int) -> ShardFiles:
             f"+ {SHARD_ESTIMATE_GB} GB for shard {shard_id} exceeds max_data_gb={settings.max_data_gb}"
         )
     name = shard_tar_name(shard_id)
+    log.info("shard %d: download start (%s split, scratch in use %.1f GB)", shard_id, settings.split, usage)
+    t0 = time.perf_counter()
     try:
-        paths = [_download_with_retries(settings, f"train/{m}/{name}", root) for m in MODALITIES]
+        paths = [_download_with_retries(settings, f"{settings.split}/{m}/{name}", root) for m in MODALITIES]
     except BaseException:
         shutil.rmtree(root, ignore_errors=True)
         raise
+    seconds = time.perf_counter() - t0
+    megabytes = sum(p.stat().st_size for p in paths) / 1e6
+    log.info(
+        "shard %d: downloaded %.0f MB in %.1f s (%.1f MB/s)", shard_id, megabytes, seconds, megabytes / max(seconds, 1e-9)
+    )
     return ShardFiles(root, *paths)
 
 

@@ -3,7 +3,7 @@
 from pathlib import Path
 from typing import Annotated, Literal, NamedTuple
 
-from pydantic import field_validator, model_validator
+from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 TERRAMESH_REVISION = "89a8597190983802e4a96ec3e54afe0cd3e51a6b"
@@ -23,9 +23,22 @@ MODEL_SPECS: dict[str, ModelSpec] = {
     "small": ModelSpec(384, 12),
     "base": ModelSpec(768, 12),
     "large": ModelSpec(1024, 24),
+    "prithvi_eo_v2_300": ModelSpec(1024, 24),
 }
 
+# Adding a model family: one encoder module, its sizes in MODEL_SPECS / MODEL_FAMILY, its tap step here.
+MODEL_FAMILY: dict[str, str] = {
+    "tiny": "terramind",
+    "small": "terramind",
+    "base": "terramind",
+    "large": "terramind",
+    "prithvi_eo_v2_300": "prithvi",
+}
+FAMILY_TAP_STEP: dict[str, int] = {"terramind": 2, "prithvi": 1}
+
 VARIANT_NAMES = ("layer_norm_all", "layer_norm_last")
+
+Split = Literal["train", "val"]
 
 
 def _split_commas(value):
@@ -39,7 +52,8 @@ class Settings(BaseSettings):
         env_prefix="TM_", env_file=TUNED_ENV, extra="ignore"
     )
 
-    model_size: Literal["tiny", "small", "base", "large"] = "base"
+    model_size: str = "base"
+    split: Split = "train"
     tap_layers: Annotated[list[int] | None, NoDecode] = None
     variants: Annotated[list[str], NoDecode] = list(VARIANT_NAMES)
     first_shard: int = 1
@@ -55,6 +69,14 @@ class Settings(BaseSettings):
     chunk_size: int | None = None
     prefetch_ahead: int = 0
     max_data_gb: float = 40.0
+    log_every: int = Field(default=10, ge=1)
+
+    @field_validator("model_size")
+    @classmethod
+    def _known_model(cls, value):
+        if value not in MODEL_SPECS:
+            raise ValueError(f"unknown model {value!r}; known: {list(MODEL_SPECS)}")
+        return value
 
     @field_validator("tap_layers", "variants", mode="before")
     @classmethod
@@ -82,7 +104,8 @@ class Settings(BaseSettings):
         if self.run_name is None:
             last = self.first_shard + self.num_shards - 1
             suffix = f"_limit{self.limit}" if self.limit is not None else ""
-            self.run_name = f"majortom_{self.first_shard}-{last}{suffix}"
+            prefix = "majortom" if self.split == "train" else f"majortom_{self.split}"
+            self.run_name = f"{prefix}_{self.first_shard}-{last}{suffix}"
         return self
 
     @property
@@ -94,9 +117,13 @@ class Settings(BaseSettings):
         return MODEL_SPECS[self.model_size].depth
 
     @property
+    def family(self) -> str:
+        return MODEL_FAMILY[self.model_size]
+
+    @property
     def taps(self) -> list[int]:
         if self.tap_layers is None:
-            return list(range(0, self.depth + 1, 2))
+            return list(range(0, self.depth + 1, FAMILY_TAP_STEP[self.family]))
         return list(self.tap_layers)
 
     @property

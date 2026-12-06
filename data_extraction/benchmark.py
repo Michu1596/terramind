@@ -123,7 +123,7 @@ def main(argv: list[str] | None = None) -> int:
     import torch
 
     from data_extraction.extract_shard import check_hf_home, load_settings
-    from data_extraction.model import Encoder
+    from data_extraction.model import build_encoder
     from data_extraction.settings import TUNED_ENV
     from data_extraction.shards import ShardDataset, download_shard, release_shard
 
@@ -147,7 +147,7 @@ def main(argv: list[str] | None = None) -> int:
     print(f"shard 1 download: {download_s:.1f} s", flush=True)
     try:
         dataset = ShardDataset(files, limit=args.samples)
-        encoder = Encoder(settings.model_size, "cuda")
+        encoder = build_encoder(settings.model_size, "cuda")
         rows = _measure(settings, dataset, encoder, batch_sizes, workers_list, len(dataset))
     finally:
         release_shard(files)

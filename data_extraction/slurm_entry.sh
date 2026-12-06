@@ -2,7 +2,7 @@
 # In-job entry point: slurm_entry.sh <mode> [args...]. Always called through sbatch.
 set -euo pipefail
 
-PY=/home/mn448378/venvs/terramind/bin/python
+PY=${TM_PYTHON:-/home/mn448378/venvs/terramind/bin/python}
 REPO=/home/mn448378/repo/terramind
 export HF_HOME=${HF_HOME:-/home/mn448378/data/terramind/hf}
 # The xet chunk cache would grow inside HF_HOME (quota) without being seen by the disk guard.
@@ -65,7 +65,16 @@ shift
 case "$mode" in
   probe) mode_probe ;;
   task-shards) task_shards ;;
-  extract) "$PY" -u -m data_extraction.extract_shard --shards "$(task_shards)" ;;
+  extract)
+    shards=$(task_shards)
+    rc=0
+    "$PY" -u -m data_extraction.extract_shard --shards "$shards" || rc=$?
+    # 75 = disk or quota full: every later task would load the model, encode a shard and fail at the write
+    if [ "$rc" -eq 75 ] && [ -n "${SLURM_ARRAY_JOB_ID:-}" ]; then
+      scancel --state=PENDING "$SLURM_ARRAY_JOB_ID" || true
+    fi
+    exit "$rc"
+    ;;
   merge) "$PY" -u -m data_extraction.merge --purge-scratch ;;
   bench) "$PY" -u -m data_extraction.benchmark --samples 1000 --batch-sizes 32,64,128 --workers 2,4 "$@" ;;
   test) "$PY" -m pytest -m cluster data_extraction/tests -v -p no:cacheprovider ;;

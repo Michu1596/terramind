@@ -4,7 +4,9 @@ terratorch and its weights are imported lazily so unit tests stay fast.
 """
 
 import logging
+import time
 from collections.abc import Callable, Sequence
+from contextlib import contextmanager, nullcontext
 from functools import cache
 
 import torch
@@ -22,16 +24,69 @@ VARIANT_FNS: dict[str, Callable[[Tensor, bool, nn.Module], Tensor]] = {
 }
 
 
+class StageTimer:
+    """Milliseconds per named stage of one forward pass; a repeated name accumulates.
+
+    On CUDA each stage is bracketed by two events that are read in `collect`, so timing adds no host
+    synchronization inside the pass; elsewhere it uses perf_counter.
+    """
+
+    def __init__(self, device: str):
+        self._cuda = torch.device(device).type == "cuda"
+        self._marks: list[tuple[str, object, object]] = []
+
+    @contextmanager
+    def stage(self, name: str):
+        if self._cuda:
+            start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+            start.record()
+            yield
+            end.record()
+        else:
+            start = time.perf_counter()
+            yield
+            end = time.perf_counter()
+        self._marks.append((name, start, end))
+
+    def collect(self) -> dict[str, float]:
+        """Stage name to milliseconds, in first-use order. Clears the marks; waits for the GPU on CUDA."""
+        out: dict[str, float] = {}
+        for name, start, end in self._marks:
+            if self._cuda:
+                end.synchronize()
+                ms = start.elapsed_time(end)
+            else:
+                ms = (end - start) * 1000.0
+            out[name] = out.get(name, 0.0) + ms
+        self._marks.clear()
+        return out
+
+    def reset(self) -> None:
+        self._marks.clear()
+
+
+def _stage(timer: StageTimer | None, name: str):
+    return timer.stage(name) if timer is not None else nullcontext()
+
+
+def block_stage(k: int) -> str:
+    return f"block{k:02d}"
+
+
 def compute_taps(
     x0: Tensor,
     blocks: Sequence[nn.Module],
     norm: nn.Module,
     layers: Sequence[int],
     variants: Sequence[str],
+    timer: StageTimer | None = None,
+    skip_tokens: int = 0,
 ) -> dict[str, dict[int, Tensor]]:
     """x0 = patch projection + pos/modality embedding, (B, N, dim). Layer k = output after k blocks.
 
-    Returns the token mean (B, dim) per variant and layer from a single pass over the blocks.
+    Returns the mean over tokens `skip_tokens:` (B, dim) per variant and layer from a single pass over the
+    blocks; `skip_tokens` is the number of leading non-patch tokens (CLS) kept out of the mean.
+    With a timer, block k is timed as `block{k:02d}` and all norm + token-mean work as `tap`.
     """
     unknown = [v for v in variants if v not in VARIANT_FNS]
     if unknown:
@@ -44,10 +99,12 @@ def compute_taps(
     h = x0
     for k in range(wanted[-1] + 1 if wanted else 0):
         if k > 0:
-            h = blocks[k - 1](h)
+            with _stage(timer, block_stage(k)):
+                h = blocks[k - 1](h)
         if k in wanted:
-            for v in variants:
-                out[v][k] = VARIANT_FNS[v](h, k == depth, norm).mean(dim=1)
+            with _stage(timer, "tap"):
+                for v in variants:
+                    out[v][k] = VARIANT_FNS[v](h, k == depth, norm)[:, skip_tokens:].mean(dim=1)
     return out
 
 
@@ -123,6 +180,8 @@ class Encoder:
         self.embedding = self.backbone.encoder_embeddings[S2_EMBEDDING]
         self.dim = int(self.embedding.dim_tokens)
         self.depth = len(self.blocks)
+        self.timer = StageTimer(device)
+        self.last_timings: dict[str, float] = {}
         if (self.dim, self.depth) != tuple(MODEL_SPECS[size]):
             raise ValueError(f"{size}: built (dim, depth) = {(self.dim, self.depth)}, MODEL_SPECS says {MODEL_SPECS[size]}")
         if getattr(self.backbone, "num_register_tokens", 0):
@@ -133,7 +192,41 @@ class Encoder:
 
     @torch.no_grad()
     def taps(self, x: Tensor, layers: Sequence[int], variants: Sequence[str]) -> dict[str, dict[int, Tensor]]:
-        emb = self.embedding(x)
-        x0 = emb["x"] + emb["emb"]
-        result = compute_taps(x0, self.blocks, self.norm, layers, variants)
-        return {v: {k: t.float().cpu() for k, t in taps.items()} for v, taps in result.items()}
+        """Also sets `last_timings` (ms per stage: embed, block01.., tap, to_cpu) for this call."""
+        self.timer.reset()
+        try:
+            with self.timer.stage("embed"):
+                emb = self.embedding(x)
+                x0 = emb["x"] + emb["emb"]
+            result = compute_taps(x0, self.blocks, self.norm, layers, variants, timer=self.timer)
+            with self.timer.stage("to_cpu"):
+                out = {v: {k: t.float().cpu() for k, t in taps.items()} for v, taps in result.items()}
+            self.last_timings = self.timer.collect()
+        finally:
+            self.timer.reset()
+        return out
+
+
+def build_encoder(model_size: str, device: str):
+    """The encoder of the model's family; extraction and benchmark only use its `EncoderLike` interface."""
+    from data_extraction.settings import MODEL_FAMILY
+
+    if MODEL_FAMILY[model_size] == "prithvi":
+        from data_extraction.prithvi import build_prithvi
+
+        return build_prithvi(model_size, device)
+    return Encoder(model_size, device)
+
+
+def preprocessing_id(model_size: str) -> str | None:
+    """Names the model-side input handling for families whose pipeline is not the TerraMind default.
+
+    None for TerraMind, whose shard fingerprints stay as they were before Prithvi existed.
+    """
+    from data_extraction.settings import MODEL_FAMILY
+
+    if MODEL_FAMILY[model_size] == "prithvi":
+        from data_extraction.prithvi import PREPROCESSING_ID
+
+        return PREPROCESSING_ID
+    return None

@@ -2,6 +2,7 @@
 
 import argparse
 import io
+import json
 import re
 import sys
 import tarfile
@@ -85,14 +86,22 @@ def ridge_cv_r2(x: torch.Tensor, y: torch.Tensor, folds: int = 5, inner_folds: i
     return 1.0 - ss_res / ss_tot
 
 
-def probe(run_dir: Path, rows: int, min_r2: float) -> int:
+def select_rows(total: int, rows: int, first: bool) -> torch.Tensor:
+    """The first `rows` rows, or a seeded random draw of them."""
+    count = min(rows, total)
+    if first:
+        return torch.arange(count)
+    return torch.randperm(total, generator=torch.Generator().manual_seed(0))[:count]
+
+
+def probe(run_dir: Path, rows: int, min_r2: float, first: bool = False) -> int:
     files = {layer_from_filename(p.name): p for p in run_dir.glob("latents_*_layer_norm_last.pt")}
     if not files:
         raise SystemExit(f"no latents_*_layer_norm_last.pt in {run_dir}")
     layer = max(files)
     data = torch.load(files[layer], map_location="cpu", weights_only=True)
     n = data["latents"].shape[0]
-    idx = torch.randperm(n, generator=torch.Generator().manual_seed(0))[: min(rows, n)]
+    idx = select_rows(n, rows, first)
     x = data["latents"][idx]
     meta = data["meta"][idx]
     targets = {"mean_elev": meta[:, 3], "abs_lat": meta[:, 0].abs()}
@@ -158,9 +167,222 @@ def provenance(files: list[str], rows: list[int]) -> int:
     return 0
 
 
+def _load_run_file(run_dir: Path, layer: int, variant: str) -> dict:
+    return torch.load(run_dir / f"latents_{layer}_{variant}.pt", map_location="cpu", weights_only=True)
+
+
+def _run_files(run_dir: Path) -> dict[tuple[int, str], Path]:
+    found = {}
+    for path in run_dir.glob("latents_*.pt"):
+        match = re.fullmatch(r"latents_(\d+)_(layer_norm_\w+)\.pt", path.name)
+        if match:
+            found[(int(match.group(1)), match.group(2))] = path
+    return found
+
+
+def compare_runs(reference: Path, candidate: Path, rows: str, latents: bool, min_cosine: float = 0.99999) -> int:
+    """Rows of two runs: keys, meta and time must be identical; with `latents`, every (layer, variant) file
+    both runs have must also agree (cosine >= min_cosine per row, at fp32 tolerance).
+
+    rows: "all" (both runs must have the same number of rows), "first-shard" (the reference manifest's row
+    count for shard 1, e.g. to compare a one-shard re-encode), or an integer count of leading rows.
+    """
+    ref_files, cand_files = _run_files(reference), _run_files(candidate)
+    common = sorted(set(ref_files) & set(cand_files))
+    if not common:
+        raise SystemExit(f"no common (layer, variant) latent file in {reference} and {candidate}")
+    layer, variant = common[-1]
+    ref, cand = torch.load(ref_files[(layer, variant)], map_location="cpu", weights_only=True), torch.load(
+        cand_files[(layer, variant)], map_location="cpu", weights_only=True
+    )
+    if rows == "all":
+        if len(ref["keys"]) != len(cand["keys"]):
+            raise SystemExit(f"rows differ: reference {len(ref['keys'])}, candidate {len(cand['keys'])}")
+        n = len(ref["keys"])
+    else:
+        n = (
+            int(json.loads((reference / "manifest.json").read_text())["shards"]["1"])
+            if rows == "first-shard"
+            else int(rows)
+        )
+        if min(len(ref["keys"]), len(cand["keys"])) < n:
+            raise SystemExit(f"need {n} rows, reference has {len(ref['keys'])}, candidate {len(cand['keys'])}")
+    if ref["keys"][:n] != cand["keys"][:n]:
+        raise SystemExit("keys differ between the runs")
+    if not torch.equal(ref["time_ns"][:n], cand["time_ns"][:n]):
+        raise SystemExit("time_ns differs between the runs")
+    if not torch.allclose(ref["meta"][:n], cand["meta"][:n], rtol=0, atol=0, equal_nan=True):
+        raise SystemExit("meta differs between the runs")
+    print(f"{n} rows: keys, time_ns and meta identical ({reference} vs {candidate})", flush=True)
+    if latents:
+        for layer, variant in common:
+            a = _load_run_file(reference, layer, variant)["latents"][:n]
+            b = _load_run_file(candidate, layer, variant)["latents"][:n]
+            cos = F.cosine_similarity(a, b, dim=1)
+            print(
+                f"layer {layer:2d} {variant:16s} cosine min {float(cos.min()):.7f} "
+                f"max |diff| {float((a - b).abs().max()):.2e}", flush=True,
+            )
+            if float(cos.min()) < min_cosine:
+                raise SystemExit(f"cosine {float(cos.min()):.6f} < {min_cosine} at layer {layer} {variant}")
+    return 0
+
+
+def _shard_ids(run_dir: Path) -> list[int]:
+    return sorted(int(p.stem.removeprefix("shard_")) for p in (run_dir / "shards").glob("shard_*.pt"))
+
+
+def compare_shards(reference: Path, candidate: Path, shards: str, latents: bool, min_cosine: float = 0.99999) -> int:
+    """Like `compare_runs`, on the per-shard files under `<run>/shards`, which exist before a merge and (unlike
+    the merged files) may be all that is left of a run. `shards` is "all" (every shard of the reference) or
+    comma-separated ids. Latents are compared for every (variant, layer) both shard files hold."""
+    ids = _shard_ids(reference) if shards == "all" else [int(v) for v in shards.split(",")]
+    if not ids:
+        raise SystemExit(f"no shard files in {reference / 'shards'}")
+    for shard_id in ids:
+        paths = [r / "shards" / f"shard_{shard_id:06d}.pt" for r in (reference, candidate)]
+        missing = [str(p) for p in paths if not p.exists()]
+        if missing:
+            raise SystemExit(f"shard {shard_id}: missing {missing}")
+        ref, cand = (torch.load(p, map_location="cpu", weights_only=True, mmap=True) for p in paths)
+        if ref["keys"] != cand["keys"]:
+            raise SystemExit(f"shard {shard_id}: keys differ between the runs")
+        if not torch.equal(ref["time_ns"], cand["time_ns"]):
+            raise SystemExit(f"shard {shard_id}: time_ns differs between the runs")
+        if not torch.allclose(ref["meta"], cand["meta"], rtol=0, atol=0, equal_nan=True):
+            raise SystemExit(f"shard {shard_id}: meta differs between the runs")
+        line = f"shard {shard_id}: {len(ref['keys'])} rows, keys, time_ns and meta identical"
+        if latents:
+            common = [(v, k) for v in ref["latents"] if v in cand["latents"] for k in ref["latents"][v] if k in cand["latents"][v]]
+            if not common:
+                raise SystemExit(f"shard {shard_id}: no common (variant, layer) in the two shard files")
+            worst = 1.0
+            for variant, layer in common:
+                cos = F.cosine_similarity(ref["latents"][variant][layer], cand["latents"][variant][layer], dim=1)
+                worst = min(worst, float(cos.min()))
+                if float(cos.min()) < min_cosine:
+                    raise SystemExit(f"shard {shard_id}: cosine {float(cos.min()):.6f} < {min_cosine} at layer {layer} {variant}")
+            line += f"; latents of {len(common)} (variant, layer) files agree, cosine min {worst:.7f}"
+        print(line, flush=True)
+    return 0
+
+
+def layer_norms(run_dir: Path) -> dict[int, dict[str, float]]:
+    """Mean L2 norm of the latents per layer and variant."""
+    out: dict[int, dict[str, float]] = {}
+    for (layer, variant), path in sorted(_run_files(run_dir).items()):
+        latents = torch.load(path, map_location="cpu", weights_only=True)["latents"]
+        out.setdefault(layer, {})[variant] = float(latents.norm(dim=1).mean())
+    return out
+
+
+PROCESSING_BASELINE_CUTOFF = "2022-01-25"  # processing baseline >= 04.00 adds +1000 to the DN
+RADIOMETRY_BAND_NAMES = ("B01", "B02", "B03", "B04", "B05", "B06", "B07", "B08", "B8A", "B09", "B11", "B12")
+PIXEL_STRIDE = 7
+
+
+def band_summary(pixels, percentiles=(0.1, 1.0, 50.0)):
+    """(12, N) int16 pixels -> per band: zero fraction, min, percentiles of the non-zero values, mean of them."""
+    import numpy as np
+
+    rows = []
+    for band in pixels:
+        valid = band[band > 0].astype(np.float64)
+        rows.append(
+            {
+                "zero": float((band == 0).mean()),
+                "min": float(valid.min()) if valid.size else float("nan"),
+                "pct": [float(v) for v in np.percentile(valid, percentiles)] if valid.size else [],
+                "mean": float(valid.mean()) if valid.size else float("nan"),
+            }
+        )
+    return rows
+
+
+def radiometry(split: str, shards: list[int], scenes: int) -> int:
+    """Print the zarr band names, per-band DN percentiles before / after the processing-baseline change, and
+    the per-channel statistics of 32-scene batches after Prithvi standardization with each DN offset."""
+    import numpy as np
+    from terratorch.models.backbones.prithvi_vit import PRITHVI_V2_MEAN, PRITHVI_V2_STD
+
+    from data_extraction.prithvi import S2_BAND_INDICES
+    from data_extraction.sample import _open_zarr_zip
+    from data_extraction.settings import Settings
+    from data_extraction.shards import _download_with_retries, build_tar_index, shard_tar_name
+
+    def read(ds):
+        bands = ds["bands"]
+        return {
+            "bands": bands.isel(time=0).values,
+            "time": ds["time"].isel(time=0).values,
+            "dims": bands.dims,
+            "coords": {n: np.asarray(c.values).tolist() for n, c in bands.coords.items() if c.ndim == 1 and c.size == 12},
+        }
+
+    settings = Settings(split=split, run_name="radiometry_probe")
+    cutoff = np.datetime64(PROCESSING_BASELINE_CUTOFF)
+    periods: dict[str, list] = {"before": [], "after": []}
+    scene_batches: list[tuple[str, np.ndarray]] = []
+    printed_names = False
+    for shard_id in shards:
+        root = settings.shard_scratch_dir / f"probe_{shard_id}"
+        path = _download_with_retries(settings, f"{split}/S2L2A/{shard_tar_name(shard_id)}", root)
+        index = build_tar_index(path)
+        chosen = np.linspace(0, len(index) - 1, min(scenes, len(index))).astype(int)
+        with open(path, "rb") as fh:
+            for i in chosen:
+                key, offset, size = index[i]
+                fh.seek(offset)
+                scene = _open_zarr_zip(fh.read(size), read)
+                if not printed_names:
+                    print(f"zarr bands dims {scene['dims']}, 12-entry coordinates {scene['coords']}", flush=True)
+                    printed_names = True
+                when = scene["time"].astype("datetime64[D]")
+                period = "after" if when >= cutoff else "before"
+                pixels = scene["bands"][:, ::PIXEL_STRIDE, ::PIXEL_STRIDE].reshape(12, -1)
+                periods[period].append(pixels)
+                scene_batches.append((period, pixels))
+        print(f"shard {shard_id}: {len(chosen)} scenes read", flush=True)
+        import shutil
+
+        shutil.rmtree(root, ignore_errors=True)
+
+    mean_ref = dict(zip(S2_BAND_INDICES, PRITHVI_V2_MEAN))
+    std_ref = dict(zip(S2_BAND_INDICES, PRITHVI_V2_STD))
+    for period, parts in periods.items():
+        if not parts:
+            print(f"\n{period} {PROCESSING_BASELINE_CUTOFF}: no scenes")
+            continue
+        pixels = np.concatenate(parts, axis=1)
+        print(f"\n{period} {PROCESSING_BASELINE_CUTOFF}: {len(parts)} scenes, {pixels.shape[1]} pixels per band")
+        print(f"{'band':>5} {'zero':>6} {'min':>7} {'p0.1':>7} {'p1':>7} {'p50':>7} {'mean':>8}   Prithvi mean / std")
+        for b, row in enumerate(band_summary(pixels)):
+            ref = f"{mean_ref[b]:.0f} / {std_ref[b]:.0f}" if b in mean_ref else ""
+            p01, p1, p50 = row["pct"] or (float("nan"),) * 3
+            print(f"{RADIOMETRY_BAND_NAMES[b]:>5} {row['zero']:6.3f} {row['min']:7.0f} {p01:7.0f} {p1:7.0f} {p50:7.0f} {row['mean']:8.0f}   {ref}")
+
+    print("\nper-channel statistics of 32-scene batches after standardization (assert_input_sane wants |mean| < 3, 0.1 < std < 5)")
+    mean = np.array(PRITHVI_V2_MEAN)[:, None]
+    std = np.array(PRITHVI_V2_STD)[:, None]
+    for offset in (0, -1000):
+        worst_mean, lowest_std, highest_std = 0.0, np.inf, 0.0
+        for lo in range(0, len(scene_batches) - 31, 32):
+            batch = np.concatenate([p[list(S2_BAND_INDICES)] for _, p in scene_batches[lo : lo + 32]], axis=1)
+            z = (np.clip(batch.astype(np.float64) + offset, 0, None) - mean) / std
+            worst_mean = max(worst_mean, float(np.abs(z.mean(axis=1)).max()))
+            lowest_std = min(lowest_std, float(z.std(axis=1).min()))
+            highest_std = max(highest_std, float(z.std(axis=1).max()))
+        print(f"offset {offset:+5d}: worst |mean| {worst_mean:.2f}, std range {lowest_std:.2f} .. {highest_std:.2f}")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
+    p_rad = sub.add_parser("radiometry")
+    p_rad.add_argument("--split", default="val")
+    p_rad.add_argument("--shards", default="1,27,54,81", help="comma-separated shard ids")
+    p_rad.add_argument("--scenes", type=int, default=250, help="scenes per shard, evenly spread")
     p_prov = sub.add_parser("provenance")
     p_prov.add_argument("--file", action="append", required=True, dest="files")
     p_prov.add_argument("--rows", default="0,1,2,4", help="file rows that the first samples of shard 1 should match")
@@ -168,10 +390,29 @@ def main(argv: list[str] | None = None) -> int:
     p_probe.add_argument("--run-dir", required=True, type=Path)
     p_probe.add_argument("--rows", type=int, default=1000)
     p_probe.add_argument("--min-r2", type=float, default=0.4)
+    p_probe.add_argument("--first-rows", action="store_true", help="use the first --rows rows instead of a random draw")
+    p_cmp = sub.add_parser("compare", help="check two runs hold the same scenes (and optionally the same latents)")
+    p_cmp.add_argument("--reference", required=True, type=Path)
+    p_cmp.add_argument("--candidate", required=True, type=Path)
+    p_cmp.add_argument("--rows", default="all", help='"all", "first-shard" or a number of leading rows')
+    p_cmp.add_argument("--latents", action="store_true", help="also compare the latents (same model on both sides)")
+    p_cmp.add_argument("--shards", help='compare the per-shard files instead of the merged ones: "all" or ids like 1,2')
+    p_norms = sub.add_parser("norms", help="mean latent L2 norm per layer and variant")
+    p_norms.add_argument("--run-dir", required=True, type=Path)
     args = parser.parse_args(argv)
+    if args.command == "radiometry":
+        return radiometry(args.split, [int(v) for v in args.shards.split(",")], args.scenes)
     if args.command == "provenance":
         return provenance(args.files, [int(r) for r in args.rows.split(",")])
-    return probe(args.run_dir, args.rows, args.min_r2)
+    if args.command == "compare":
+        if args.shards:
+            return compare_shards(args.reference, args.candidate, args.shards, args.latents)
+        return compare_runs(args.reference, args.candidate, args.rows, args.latents)
+    if args.command == "norms":
+        for layer, per_variant in layer_norms(args.run_dir).items():
+            print(f"layer {layer:2d} " + "  ".join(f"{v} {norm:9.3f}" for v, norm in per_variant.items()), flush=True)
+        return 0
+    return probe(args.run_dir, args.rows, args.min_r2, args.first_rows)
 
 
 if __name__ == "__main__":
