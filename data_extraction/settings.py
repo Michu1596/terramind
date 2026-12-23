@@ -23,7 +23,14 @@ MODEL_SPECS: dict[str, ModelSpec] = {
     "small": ModelSpec(384, 12),
     "base": ModelSpec(768, 12),
     "large": ModelSpec(1024, 24),
+    "prithvi_eo_v2_tiny_tl": ModelSpec(192, 12),
+    "prithvi_eo_v1_100": ModelSpec(768, 12),
     "prithvi_eo_v2_300": ModelSpec(1024, 24),
+    "prithvi_eo_v2_600": ModelSpec(1280, 32),
+    "thor_v1_tiny": ModelSpec(192, 12),
+    "thor_v1_small": ModelSpec(384, 12),
+    "thor_v1_base": ModelSpec(768, 12),
+    "thor_v1_large": ModelSpec(1024, 24),
 }
 
 # Adding a model family: one encoder module, its sizes in MODEL_SPECS / MODEL_FAMILY, its tap step here.
@@ -32,9 +39,16 @@ MODEL_FAMILY: dict[str, str] = {
     "small": "terramind",
     "base": "terramind",
     "large": "terramind",
+    "prithvi_eo_v2_tiny_tl": "prithvi",
+    "prithvi_eo_v1_100": "prithvi",
     "prithvi_eo_v2_300": "prithvi",
+    "prithvi_eo_v2_600": "prithvi",
+    "thor_v1_tiny": "thor",
+    "thor_v1_small": "thor",
+    "thor_v1_base": "thor",
+    "thor_v1_large": "thor",
 }
-FAMILY_TAP_STEP: dict[str, int] = {"terramind": 2, "prithvi": 1}
+FAMILY_TAP_STEP: dict[str, int] = {"terramind": 2, "prithvi": 1, "thor": 1}
 
 VARIANT_NAMES = ("layer_norm_all", "layer_norm_last")
 

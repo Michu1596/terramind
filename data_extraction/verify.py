@@ -376,6 +376,70 @@ def radiometry(split: str, shards: list[int], scenes: int) -> int:
     return 0
 
 
+def block_constant_fraction(band, factor: int) -> float:
+    """Fraction of the factor x factor blocks of one (H, W) band that hold a single value."""
+    import numpy as np
+
+    h, w = band.shape
+    blocks = band[: h - h % factor, : w - w % factor].reshape(h // factor, factor, w // factor, factor)
+    return float((blocks.max(axis=(1, 3)) == blocks.min(axis=(1, 3))).mean())
+
+
+def thor_radiometry(split: str, shards: list[int], scenes: int) -> int:
+    """Step 0 for THOR: per-band TerraMesh DN statistics against THOR's pretraining statistics under both candidate
+    scalings (DN / 10000 and (DN + 1000) / 10000), the no-data fraction, and how often the 2x2 / 6x6 blocks of the
+    20 m / 60 m bands are constant (constant blocks mean average pooling returns the native pixels)."""
+    import shutil
+
+    import numpy as np
+
+    from data_extraction.sample import _open_zarr_zip
+    from data_extraction.settings import Settings
+    from data_extraction.shards import _download_with_retries, build_tar_index, shard_tar_name
+    from data_extraction.thor import POOL, S2_CHANNELS, S2_GSD, S2_MEAN, S2_STD
+
+    settings = Settings(split=split, run_name="radiometry_probe")
+    pixels: list = []
+    constant: dict[str, list[float]] = {c: [] for c in S2_CHANNELS if POOL[S2_GSD[c]] > 1}
+    for shard_id in shards:
+        root = settings.shard_scratch_dir / f"thor_probe_{shard_id}"
+        path = _download_with_retries(settings, f"{split}/S2L2A/{shard_tar_name(shard_id)}", root)
+        index = build_tar_index(path)
+        chosen = np.linspace(0, len(index) - 1, min(scenes, len(index))).astype(int)
+        with open(path, "rb") as fh:
+            for i in chosen:
+                _key, offset, size = index[i]
+                fh.seek(offset)
+                bands = _open_zarr_zip(fh.read(size), lambda ds: ds["bands"].isel(time=0).values)
+                pixels.append(bands[:, ::PIXEL_STRIDE, ::PIXEL_STRIDE].reshape(12, -1))
+                for b, name in enumerate(S2_CHANNELS):
+                    if name in constant:
+                        constant[name].append(block_constant_fraction(bands[b], POOL[S2_GSD[name]]))
+        print(f"shard {shard_id}: {len(chosen)} scenes read", flush=True)
+        shutil.rmtree(root, ignore_errors=True)
+
+    allpix = np.concatenate(pixels, axis=1).astype(np.float64)
+    print(f"\n{allpix.shape[1]} pixels per band from {len(pixels)} scenes; non-zero values only for mean / std")
+    print(f"{'band':>5} {'channel':>16} {'zero':>6} {'mean':>7} {'std':>7} {'THOR mean':>10} {'THOR std':>9} {'d/std +0':>9} {'d/std +1000':>12}")
+    totals = {0: [], 1000: []}
+    for b, name in enumerate(S2_CHANNELS):
+        valid = allpix[b][allpix[b] > 0]
+        t_mean, t_std = S2_MEAN[name] * 10000, S2_STD[name] * 10000
+        row = []
+        for offset in (0, 1000):
+            delta = abs(valid.mean() + offset - t_mean) / t_std
+            totals[offset].append(delta)
+            row.append(delta)
+        print(f"{RADIOMETRY_BAND_NAMES[b]:>5} {name:>16} {(allpix[b] == 0).mean():6.4f} {valid.mean():7.0f} {valid.std():7.0f} "
+              f"{t_mean:10.0f} {t_std:9.0f} {row[0]:9.3f} {row[1]:12.3f}")
+    for offset, deltas in totals.items():
+        print(f"offset {offset:+5d}: mean |d|/std {np.mean(deltas):.3f}, worst {np.max(deltas):.3f}")
+    print("\nconstant blocks (average pooling returns the native pixel when 1.0):")
+    for name, values in constant.items():
+        print(f"  {name:>16} {POOL[S2_GSD[name]]}x{POOL[S2_GSD[name]]}: {np.mean(values):.4f}")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
@@ -383,6 +447,7 @@ def main(argv: list[str] | None = None) -> int:
     p_rad.add_argument("--split", default="val")
     p_rad.add_argument("--shards", default="1,27,54,81", help="comma-separated shard ids")
     p_rad.add_argument("--scenes", type=int, default=250, help="scenes per shard, evenly spread")
+    p_rad.add_argument("--thor", action="store_true", help="THOR statistics, both scalings, no-data and block constancy")
     p_prov = sub.add_parser("provenance")
     p_prov.add_argument("--file", action="append", required=True, dest="files")
     p_prov.add_argument("--rows", default="0,1,2,4", help="file rows that the first samples of shard 1 should match")
@@ -401,6 +466,8 @@ def main(argv: list[str] | None = None) -> int:
     p_norms.add_argument("--run-dir", required=True, type=Path)
     args = parser.parse_args(argv)
     if args.command == "radiometry":
+        if args.thor:
+            return thor_radiometry(args.split, [int(v) for v in args.shards.split(",")], args.scenes)
         return radiometry(args.split, [int(v) for v in args.shards.split(",")], args.scenes)
     if args.command == "provenance":
         return provenance(args.files, [int(r) for r in args.rows.split(",")])

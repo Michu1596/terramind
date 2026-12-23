@@ -4,3 +4,5 @@ xarray<=2024.11.0
 pydantic-settings
 huggingface_hub
 pytest
+# THOR-1.0 encoder (--no-deps: its pins would replace torch / terratorch / timm; never install thor_terratorch_ext)
+thor @ git+https://github.com/FM4CS/THOR@7ded3cea673ac21fe2bcadf9f3d9d4506eb6ab5f

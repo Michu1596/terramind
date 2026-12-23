@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 # Submit latent extraction (TerraMind or Prithvi) to Slurm, then follow the job logs until the jobs end.
 #   launch.sh run   [--split train|val] [--shards N] [--first S=1] [--model NAME=base] [--time HH:MM:SS]
-#                   [--concurrency C=4] [--shards-per-task K] [--gpu TYPE] [--variants V[,V]] [--no-merge]
+#                   [--concurrency C=4] [--shards-per-task K] [--gpu TYPE] [--mem SIZE] [--variants V[,V]] [--no-merge]
 #                   [--dry-run] [--force] [--no-follow] [--no-disk-check]
 #                   --shards defaults to 9 for train and to all 81 majortom shards for val
 #   launch.sh probe | bench [--model NAME] [--gpu TYPE] [--no-write] | test      (all accept --dry-run, --no-follow)
 # Values in tuned.env are defaults; flags win. Re-running after a failure resubmits everything:
 # finished shards exit immediately.
-# model: tiny, small, base, large (TerraMind) or prithvi_eo_v2_300 (Prithvi-EO-2.0-300M)
+# model: tiny, small, base, large (TerraMind), prithvi_eo_{v2_tiny_tl,v1_100,v2_300,v2_600} (Prithvi-EO tiny-TL / 1.0-100M / 2.0-300M / 2.0-600M) or thor_v1_{tiny,small,base,large} (THOR-1.0)
 # variants: layer_norm_all, layer_norm_last (default: both; a variant doubles the disk a run needs)
 # Following: the job logs are printed live; Ctrl-C only detaches (the jobs keep running) and the exit status
 # is 1 when a job failed, was cancelled or timed out. --no-follow submits and returns (use it in scripts).
@@ -40,7 +40,7 @@ if [ -f "$TUNED_ENV" ]; then
 fi
 
 SPLIT=train SHARDS="" FIRST=1 MODEL=base CONCURRENCY=${TM_CONCURRENCY:-$MAX_GPUS} GPU="" MERGE=1 DRY=0 FORCE=0 BENCH_ARGS=""
-VARIANTS="" FOLLOW=1 DISK_CHECK=1
+VARIANTS="" FOLLOW=1 DISK_CHECK=1 MEM=""
 TIME=${TM_SLURM_TIME:-} PER_TASK=${TM_SHARDS_PER_TASK:-1}
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -52,6 +52,7 @@ while [ $# -gt 0 ]; do
     --concurrency) CONCURRENCY=${2:?--concurrency needs a value}; shift 2 ;;
     --shards-per-task) PER_TASK=${2:?--shards-per-task needs a value}; shift 2 ;;
     --gpu) GPU=${2:?--gpu needs a value}; shift 2 ;;
+    --mem) MEM=${2:?--mem needs a value}; shift 2 ;;
     --no-merge) MERGE=0; shift ;;
     --dry-run) DRY=1; shift ;;
     --force) FORCE=1; shift ;;
@@ -91,6 +92,8 @@ if [ -n "$VARIANTS" ]; then  # exported only when asked for: tuned.env is shared
 fi
 
 COMMON=(--partition=common --qos=mn448378_bml --mem-bind=local "--chdir=$REPO")
+# The default (8000M for 4 CPUs) is too small to build a 600M-parameter model (the load alone peaks above it).
+[ -z "$MEM" ] || COMMON+=("--mem=$MEM")
 GPU_ARGS=(--cpus-per-task=4 "--gres=gpu:${GPU:+$GPU:}1")
 [ -z "${TM_EXCLUDE_NODES:-}" ] || GPU_ARGS+=("--exclude=$TM_EXCLUDE_NODES")
 

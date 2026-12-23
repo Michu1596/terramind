@@ -73,6 +73,16 @@ def block_stage(k: int) -> str:
     return f"block{k:02d}"
 
 
+def tap_variants(
+    h: Tensor, is_last: bool, norm: nn.Module, variants: Sequence[str], skip_tokens: int = 0
+) -> dict[str, Tensor]:
+    """The tap of one layer for each variant: mean over tokens `skip_tokens:` of the (normalized) state `h`.
+
+    Shared by the block loop of `compute_taps` and by encoders that tap a model's own forward pass with hooks.
+    """
+    return {v: VARIANT_FNS[v](h, is_last, norm)[:, skip_tokens:].mean(dim=1) for v in variants}
+
+
 def compute_taps(
     x0: Tensor,
     blocks: Sequence[nn.Module],
@@ -103,8 +113,8 @@ def compute_taps(
                 h = blocks[k - 1](h)
         if k in wanted:
             with _stage(timer, "tap"):
-                for v in variants:
-                    out[v][k] = VARIANT_FNS[v](h, k == depth, norm)[:, skip_tokens:].mean(dim=1)
+                for v, tap in tap_variants(h, k == depth, norm, variants, skip_tokens).items():
+                    out[v][k] = tap
     return out
 
 
@@ -211,10 +221,15 @@ def build_encoder(model_size: str, device: str):
     """The encoder of the model's family; extraction and benchmark only use its `EncoderLike` interface."""
     from data_extraction.settings import MODEL_FAMILY
 
-    if MODEL_FAMILY[model_size] == "prithvi":
+    family = MODEL_FAMILY[model_size]
+    if family == "prithvi":
         from data_extraction.prithvi import build_prithvi
 
         return build_prithvi(model_size, device)
+    if family == "thor":
+        from data_extraction.thor import build_thor
+
+        return build_thor(model_size, device)
     return Encoder(model_size, device)
 
 
@@ -225,8 +240,13 @@ def preprocessing_id(model_size: str) -> str | None:
     """
     from data_extraction.settings import MODEL_FAMILY
 
-    if MODEL_FAMILY[model_size] == "prithvi":
-        from data_extraction.prithvi import PREPROCESSING_ID
+    family = MODEL_FAMILY[model_size]
+    if family == "prithvi":
+        from data_extraction.prithvi import preprocessing_id as prithvi_preprocessing_id
+
+        return prithvi_preprocessing_id(model_size)
+    if family == "thor":
+        from data_extraction.thor import PREPROCESSING_ID
 
         return PREPROCESSING_ID
     return None
